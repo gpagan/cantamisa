@@ -1,0 +1,145 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../vendor/autoload.php';
+
+use CantaMisa\Console\ImportadorLeCantare;
+use CantaMisa\Core\Database;
+use CantaMisa\Core\Env;
+use CantaMisa\Core\MigrationRunner;
+use CantaMisa\Core\SeedRunner;
+use CantaMisa\Repositories\ArchivoRepository;
+use CantaMisa\Support\SubidaArchivo;
+
+Env::load(__DIR__ . '/../.env');
+
+$comando = $argv[1] ?? null;
+
+$config = require __DIR__ . '/../config/database.php';
+$db = new Database($config['host'], $config['puerto'], $config['nombre'], $config['usuario'], $config['clave']);
+
+match ($comando) {
+    'migrate' => (new MigrationRunner($db, __DIR__ . '/../database/migrations'))->migrar(),
+    'seed' => (new SeedRunner($db, __DIR__ . '/../database/seeds'))->ejecutar(),
+    'importar:lecantare' => importarLeCantare($db, $config, array_slice($argv, 2)),
+    default => imprimirAyuda(),
+};
+
+/**
+ * Importa los cantos de la base heredada a la estructura de CantaMisa.
+ *
+ * Uso:
+ *   php bin/cm importar:lecantare
+ *   php bin/cm importar:lecantare --simular
+ *   php bin/cm importar:lecantare --dsn="mysql:host=127.0.0.1;port=3306;dbname=lecantare_db;charset=utf8mb4"
+ *   php bin/cm importar:lecantare --dsn=lecantare_db --usuario=root --clave=secreto
+ *   php bin/cm importar:lecantare --uploads="C:\laragon\www\lecantare\uploads"
+ *
+ * Sin `--dsn` se usa la misma conexión del .env con la base `lecantare_db`.
+ * `--simular` recorre todo el proceso pero deshace los cambios al terminar:
+ * sirve para revisar el reporte antes de escribir de verdad.
+ *
+ * @param array<string, mixed> $config
+ * @param array<int, string> $argumentos
+ */
+function importarLeCantare(Database $db, array $config, array $argumentos): void
+{
+    $opciones = [];
+
+    foreach ($argumentos as $argumento) {
+        if (preg_match('/^--([^=]+)(?:=(.*))?$/', $argumento, $coincidencia) === 1) {
+            $opciones[$coincidencia[1]] = $coincidencia[2] ?? true;
+        }
+    }
+
+    $baseOrigen = is_string($opciones['dsn'] ?? null) && $opciones['dsn'] !== ''
+        ? $opciones['dsn']
+        : 'lecantare_db';
+
+    $dsn = str_contains($baseOrigen, ':')
+        ? $baseOrigen
+        : "mysql:host={$config['host']};port={$config['puerto']};dbname={$baseOrigen};charset=utf8mb4";
+
+    $usuario = (string) ($opciones['usuario'] ?? $config['usuario']);
+    $clave = (string) ($opciones['clave'] ?? $config['clave']);
+
+    try {
+        $origen = new PDO($dsn, $usuario, $clave, [
+            PDO::ATTR_EMULATE_PREPARES => false,
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+    } catch (PDOException $error) {
+        fwrite(STDERR, "No se pudo conectar con la base de origen:\n  {$error->getMessage()}\n");
+
+        exit(1);
+    }
+
+    $uploads = is_string($opciones['uploads'] ?? null) && $opciones['uploads'] !== ''
+        ? $opciones['uploads']
+        : dirname(__DIR__) . '/../lecantare/uploads';
+
+    $directorioStorage = __DIR__ . '/../storage/uploads';
+    $subidas = new SubidaArchivo(new ArchivoRepository($db), $directorioStorage);
+    $simular = isset($opciones['simular']);
+
+    $reporte = (new ImportadorLeCantare($db, $origen, $subidas, $uploads))->ejecutar($simular);
+
+    echo "Importación desde lecantare_db" . ($simular ? ' (SIMULACIÓN, sin guardar)' : '') . "\n";
+    echo '  Cantos importados:  ' . count($reporte['importados']) . "\n";
+    echo '  Cantos vinculados:  ' . count($reporte['vinculados']) . "\n";
+    echo '  Cantos omitidos:    ' . count($reporte['omitidos']) . "\n";
+    echo '  Autores creados:    ' . count($reporte['autores_creados']) . "\n";
+    echo '  Autores ampliados:  ' . count($reporte['autores_actualizados']) . "\n";
+
+    if ($reporte['enlaces_cover_omitidos'] > 0) {
+        echo '  Enlaces cover omitidos (sin letra de cover): ' . $reporte['enlaces_cover_omitidos'] . "\n";
+    }
+
+    foreach ($reporte['vinculados'] as $canto) {
+        echo "    ~ #{$canto['id']} {$canto['titulo']} ({$canto['nota']})\n";
+    }
+
+    foreach ($reporte['omitidos'] as $canto) {
+        echo "    - {$canto['titulo']}: {$canto['motivo']}\n";
+    }
+
+    foreach (['autores_creados' => 'Autores creados', 'tags_creados' => 'Tags creados', 'tiempos_creados' => 'Tiempos creados'] as $claveReporte => $etiqueta) {
+        if ($reporte[$claveReporte] !== []) {
+            echo "  {$etiqueta}: " . implode(', ', $reporte[$claveReporte]) . "\n";
+        }
+    }
+
+    if ($reporte['partituras_faltantes'] !== []) {
+        echo "  Partituras no encontradas en el origen:\n";
+
+        foreach ($reporte['partituras_faltantes'] as $partitura) {
+            echo "    ! {$partitura['titulo']}: {$partitura['archivo']}\n";
+        }
+    }
+
+    if ($reporte['avisos'] !== []) {
+        echo "  Avisos:\n";
+
+        foreach ($reporte['avisos'] as $aviso) {
+            echo "    ! {$aviso}\n";
+        }
+    }
+}
+
+function imprimirAyuda(): void
+{
+    echo "Uso: php bin/cm <comando>\n\n";
+    echo "Comandos disponibles:\n";
+    echo "  migrate              Ejecuta las migraciones pendientes\n";
+    echo "  seed                 Siembra los datos base (catálogos, admin, canto de ejemplo)\n";
+    echo "  importar:lecantare   Importa los cantos de la base heredada lecantare_db\n";
+    echo "\nOpciones de importar:lecantare:\n";
+    echo "  --simular            Recorre y reporta sin guardar cambios\n";
+    echo "  --dsn=BASE           Base o DSN completo de origen (por defecto lecantare_db)\n";
+    echo "  --usuario=USUARIO    Usuario de la base de origen\n";
+    echo "  --clave=CLAVE        Clave de la base de origen\n";
+    echo "  --uploads=RUTA       Carpeta de archivos heredados (fotos y partituras)\n";
+}
